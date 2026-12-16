@@ -1,6 +1,7 @@
 """Atomic local spool, SQLite WAL state/archive, and idempotent flush."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -14,7 +15,20 @@ from typing import Any, Callable, Iterator
 
 from .config import Credentials, get_spool_dir, get_state_db_path, load_credentials
 from .otlp import build_otlp_logs_payload, build_otlp_metrics_payload, post_otlp_json
-from .schema import TelemetryEvent
+from .schema import TelemetryEvent, now_unix_ns
+
+# Grafana Cloud ingestion windows:
+# - Loki drops/rejects logs older than its stream/age window on backfill; clamp >2h logs to now while keeping original ended_at in JSON.
+# - Mimir rejects metrics older than out_of_order_time_window (err-mimir-sample-timestamp-too-old); skip stale historical gauges >15m and stamp collector counters at flush time.
+LOG_BACKFILL_CLAMP_AGE_NS = 2 * 3600 * 1_000_000_000
+METRIC_STALE_AGE_NS = 15 * 60 * 1_000_000_000
+_COLLECTION_TIME_COUNTERS = frozenset(
+    {
+        "agent_collect_runs_total",
+        "telemetry_schema_errors_total",
+        "agent_emit_events_total",
+    }
+)
 
 if os.name == "nt":
     import msvcrt
@@ -294,11 +308,13 @@ def flush_spool(
     credentials: Credentials | None = None,
     dry_run: bool = False,
     sender: Callable[[Credentials, str, dict[str, Any]], tuple[int, str]] = post_otlp_json,
+    now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Flush queued spool files to Grafana Cloud OTLP in batches."""
     sdir = spool_dir or get_spool_dir()
     dbp = db_path or get_state_db_path()
     lock_file = dbp.parent / "flush.lock"
+    flush_ts_ns = int(now_ns if now_ns is not None else now_unix_ns())
 
     with _flush_lock(lock_file) as acquired:
         if not acquired:
@@ -358,12 +374,41 @@ def flush_spool(
                     "corrupt_files": corrupt_files,
                 }
 
-            logs_payload = build_otlp_logs_payload(events)
+            events_sorted = sorted(events, key=lambda e: e.timestamp_ns)
+            logs_events: list[TelemetryEvent] = []
+            backfilled_logs = 0
+            for ev in events_sorted:
+                if flush_ts_ns - ev.timestamp_ns > LOG_BACKFILL_CLAMP_AGE_NS:
+                    backfilled_logs += 1
+                    attrs = dict(ev.attributes)
+                    attrs["backfilled"] = "true"
+                    attrs["original_timestamp_ns"] = str(ev.timestamp_ns)
+                    logs_events.append(
+                        dataclasses.replace(
+                            ev,
+                            timestamp_ns=flush_ts_ns,
+                            attributes=attrs,
+                        )
+                    )
+                else:
+                    logs_events.append(ev)
+
+            logs_payload = build_otlp_logs_payload(logs_events, observed_time_ns=flush_ts_ns)
 
             metric_entries: list[dict[str, Any]] = []
-            for ev in events:
+            skipped_stale_metrics = 0
+            for ev in events_sorted:
                 for mp in ev.metrics:
-                    ts_ns = mp.timestamp_ns or ev.timestamp_ns
+                    raw_ts_ns = mp.timestamp_ns or ev.timestamp_ns
+                    is_collection_counter = mp.name in _COLLECTION_TIME_COUNTERS and mp.kind == "counter"
+                    if is_collection_counter:
+                        ts_ns = flush_ts_ns if (flush_ts_ns - raw_ts_ns > METRIC_STALE_AGE_NS) else raw_ts_ns
+                    else:
+                        if flush_ts_ns - raw_ts_ns > METRIC_STALE_AGE_NS:
+                            skipped_stale_metrics += 1
+                            continue
+                        ts_ns = raw_ts_ns
+
                     if mp.kind == "counter":
                         if dry_run:
                             val, start_ns = mp.value, ts_ns
@@ -403,6 +448,8 @@ def flush_spool(
                     "status": "dry_run",
                     "pending_files": len(files),
                     "would_send_events": len(events),
+                    "backfilled_logs": backfilled_logs,
+                    "skipped_stale_metrics": skipped_stale_metrics,
                     "skipped_duplicates": skipped_dups,
                     "corrupt_files": corrupt_files,
                     "logs_payload": logs_payload,
@@ -430,6 +477,8 @@ def flush_spool(
                 "flushed_files": len(files_to_remove),
                 "sent_events": len(events),
                 "sent_metrics": len(metric_entries),
+                "backfilled_logs": backfilled_logs,
+                "skipped_stale_metrics": skipped_stale_metrics,
                 "skipped_duplicates": skipped_dups,
                 "corrupt_files": corrupt_files,
             }

@@ -11,7 +11,7 @@ from typing import Any
 
 from . import __version__
 from .config import Credentials
-from .schema import TelemetryEvent
+from .schema import TelemetryEvent, now_unix_ns
 
 _SEVERITY_NUMBERS: dict[str, int] = {
     "TRACE": 1,
@@ -62,12 +62,17 @@ def _resource_key(resource: dict[str, str]) -> tuple[tuple[str, str], ...]:
     return tuple(sorted((str(k), str(v)) for k, v in resource.items()))
 
 
-def build_otlp_logs_payload(events: list[TelemetryEvent]) -> dict[str, Any]:
+def build_otlp_logs_payload(
+    events: list[TelemetryEvent],
+    *,
+    observed_time_ns: int | None = None,
+) -> dict[str, Any]:
     """Build an OTLP ExportLogsServiceRequest JSON payload grouped by resource."""
     grouped: dict[tuple[tuple[str, str], ...], list[TelemetryEvent]] = defaultdict(list)
     for ev in events:
         grouped[_resource_key(ev.resource)].append(ev)
 
+    obs_ns_str = str(int(observed_time_ns if observed_time_ns is not None else now_unix_ns()))
     resource_logs: list[dict[str, Any]] = []
     for res_items, group_events in grouped.items():
         res_dict = dict(res_items)
@@ -87,7 +92,7 @@ def build_otlp_logs_payload(events: list[TelemetryEvent]) -> dict[str, Any]:
             log_records.append(
                 {
                     "timeUnixNano": ts_str,
-                    "observedTimeUnixNano": ts_str,
+                    "observedTimeUnixNano": obs_ns_str,
                     "severityNumber": sev_num,
                     "severityText": sev_text,
                     "body": {"stringValue": json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))},
@@ -194,9 +199,28 @@ def post_otlp_json(
     try:
         with urllib.request.urlopen(req, timeout=credentials.timeout_sec) as resp:
             resp_text = resp.read().decode("utf-8", errors="replace")
+            _check_partial_success(signal_path, resp_text)
             return resp.status, resp_text
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
         raise OtlpSendError(f"OTLP HTTP {exc.code} on {signal_path}: {err_body[:300]}") from exc
     except urllib.error.URLError as exc:
         raise OtlpSendError(f"OTLP connection error on {signal_path}: {exc.reason}") from exc
+
+
+def _check_partial_success(signal_path: str, resp_text: str) -> None:
+    """Fail loud if OTLP gateway accepted HTTP 200 but rejected records via partialSuccess."""
+    if not resp_text.strip():
+        return
+    try:
+        data = json.loads(resp_text)
+    except json.JSONDecodeError:
+        return
+    ps = data.get("partialSuccess") if isinstance(data, dict) else None
+    if not isinstance(ps, dict):
+        return
+    for key in ("rejectedLogRecords", "rejectedDataPoints", "rejectedSpans"):
+        val = ps.get(key)
+        if val and int(val) > 0:
+            msg = ps.get("errorMessage") or "partial rejection"
+            raise OtlpSendError(f"OTLP partialSuccess rejection on {signal_path} ({key}={val}): {msg}")
