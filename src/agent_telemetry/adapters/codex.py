@@ -3,57 +3,17 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import resolve_project_meta
-from ..schema import MetricPoint, TelemetryEvent, build_resource, now_unix_ns
+from ..schema import TelemetryEvent
+from .common import build_session_summary_event, extract_asset_and_step
 
-_RE_STEP = re.compile(r"\b(STEP\s*\d+(?:-[A-Z0-9]+)?)\b", re.IGNORECASE)
-_RE_ASSET_BRIEF = re.compile(r"Art[/\\]([A-Za-z0-9_-]+)[/\\](?:Work|Source|Concept)", re.IGNORECASE)
 _RE_YIELD_MS = re.compile(r'["\']?yield_time_ms["\']?\s*:\s*(\d+)')
 
 
-def _parse_iso_ns(ts: str | None) -> int | None:
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp() * 1_000_000_000)
-    except Exception:
-        return None
-
-
-def _extract_asset_and_step(prompt_texts: list[str]) -> tuple[str | None, str | None]:
-    combined = "\n".join(prompt_texts)
-    asset: str | None = None
-    step: str | None = None
-    m_asset = _RE_ASSET_BRIEF.search(combined)
-    if m_asset:
-        asset = m_asset.group(1)
-    m_step = _RE_STEP.search(combined)
-    if m_step:
-        step = re.sub(r"\s+", " ", m_step.group(1).upper())
-    return asset, step
-
-
-def _step_category(step: str | None) -> str:
-    if not step:
-        return "unspecified"
-    return step.lower().replace(" ", "_")
-
-
 def parse_codex_rollout(path: Path) -> TelemetryEvent:
-    """Convert a Codex rollout-*.jsonl file into a canonical TelemetryEvent.
-
-    Never gates emission on completion events. Always emits an event even if the
-    upstream JSONL schema drifts; reports missing fields via `schema_status`
-    ('ok' | 'degraded' | 'broken') and increments `telemetry_schema_errors_total`
-    when degraded or broken.
-    """
+    """Convert a Codex rollout-*.jsonl file into a canonical TelemetryEvent."""
     st = path.stat()
     line_count = 0
     json_errors = 0
@@ -88,8 +48,6 @@ def parse_codex_rollout(path: Path) -> TelemetryEvent:
     has_task_complete = False
     has_turn_aborted = False
     turn_ids: set[str] = set()
-
-    # Keep raw token_usage_record list to separate compaction overhead if response_ids match
     tur_records: list[dict[str, Any]] = []
 
     try:
@@ -226,18 +184,14 @@ def parse_codex_rollout(path: Path) -> TelemetryEvent:
         json_errors += 1
         prompt_texts.append(f"read_error:{exc}")
 
-    # Compaction token breakdown
     for rec in tur_records:
         if rec.get("response_id") in compaction_resp_ids:
             u = rec["usage"]
             compaction_in += int(u.get("input_tokens") or 0)
             compaction_out += int(u.get("output_tokens") or 0)
 
-    # Fallback session id from filename if missing
-    fallback_sid = path.stem
-    effective_sid = str(thread_id or session_id or fallback_sid)
+    effective_sid = str(thread_id or session_id or path.stem)
 
-    # Determine Fail-Loud schema health
     missing_fields: list[str] = []
     if line_count == 0 or (json_errors == line_count and line_count > 0):
         schema_status = "broken"
@@ -255,16 +209,13 @@ def parse_codex_rollout(path: Path) -> TelemetryEvent:
             missing_fields.append(f"json_parse_errors:{json_errors}")
         schema_status = "degraded" if missing_fields else "ok"
 
-    # Compute token totals (prefer token_usage_record since it includes compaction)
     if tur_usages:
         total_in = sum(u["input"] for u in tur_usages)
         total_cached = sum(u["cached"] for u in tur_usages)
         total_out = sum(u["output"] for u in tur_usages)
         total_reasoning = sum(u["reasoning"] for u in tur_usages)
         ctxs = sorted(u["input"] for u in tur_usages)
-        ctx_min = ctxs[0]
-        ctx_max = ctxs[-1]
-        ctx_median = ctxs[len(ctxs) // 2]
+        ctx_min, ctx_max, ctx_median = ctxs[0], ctxs[-1], ctxs[len(ctxs) // 2]
         ctx_mean = round(total_in / len(ctxs), 1)
         roundtrips = len(tur_usages)
     elif tc_total is not None:
@@ -272,16 +223,17 @@ def parse_codex_rollout(path: Path) -> TelemetryEvent:
         total_cached = tc_total["cached"]
         total_out = tc_total["output"]
         total_reasoning = tc_total["reasoning"]
-        ctx_min = ctx_max = ctx_median = ctx_mean = 0
+        ctx_min = ctx_max = ctx_median = 0
+        ctx_mean = 0.0
         roundtrips = 0
     else:
         total_in = total_cached = total_out = total_reasoning = 0
-        ctx_min = ctx_max = ctx_median = ctx_mean = 0
+        ctx_min = ctx_max = ctx_median = 0
+        ctx_mean = 0.0
         roundtrips = 0
 
     uncached_in = max(0, total_in - total_cached)
 
-    # Quota deltas
     q5_start = q5_end = q7_start = q7_end = None
     cred_start = cred_end = None
     if rate_limits:
@@ -298,13 +250,6 @@ def parse_codex_rollout(path: Path) -> TelemetryEvent:
     q5_delta = round(q5_end - q5_start, 2) if (q5_start is not None and q5_end is not None) else None
     q7_delta = round(q7_end - q7_start, 2) if (q7_start is not None and q7_end is not None) else None
 
-    # Duration
-    t0_ns = _parse_iso_ns(first_ts)
-    t1_ns = _parse_iso_ns(last_ts)
-    duration_sec = round((t1_ns - t0_ns) / 1e9, 2) if (t0_ns and t1_ns and t1_ns >= t0_ns) else 0.0
-    event_ts_ns = t1_ns or t0_ns or now_unix_ns()
-
-    # Status classification
     if schema_status == "broken":
         status = "broken"
     elif has_task_complete:
@@ -316,149 +261,57 @@ def parse_codex_rollout(path: Path) -> TelemetryEvent:
     else:
         status = "in_progress_or_unclosed"
 
-    proj_meta = resolve_project_meta(cwd)
-    asset, step = _extract_asset_and_step(prompt_texts)
-
-    resource = build_resource(
-        project=proj_meta["project"],
-        env=proj_meta["env"],
-        service_name="agent-session",
-        agent_runtime="codex",
-        agent_model=model or "unknown",
-        agent_mode=effort or "unknown",
-    )
-
-    body: dict[str, Any] = {
-        "session_id": effective_sid,
-        "parent_session_id": session_id,
-        "source": source,
-        "cwd": cwd,
-        "file_name": path.name,
-        "file_size_bytes": st.st_size,
-        "line_count": line_count,
-        "started_at": first_ts,
-        "ended_at": last_ts,
-        "duration_sec": duration_sec,
-        "status": status,
-        "schema_status": schema_status,
-        "missing_fields": missing_fields,
-        "asset": asset,
-        "step": step,
-        "approval_policy": approval_policy,
-        "sandbox_type": sandbox_type,
-        "turns": len(turn_ids) if turn_ids else (1 if roundtrips else 0),
-        "api_roundtrips": roundtrips,
-        "input_tokens": total_in,
-        "cached_input_tokens": total_cached,
-        "uncached_input_tokens": uncached_in,
-        "output_tokens": total_out,
-        "reasoning_tokens": total_reasoning,
-        "compactions": compactions,
-        "compaction_input_tokens": compaction_in,
-        "compaction_output_tokens": compaction_out,
-        "ctx_min": ctx_min,
-        "ctx_median": ctx_median,
-        "ctx_mean": ctx_mean,
-        "ctx_max": ctx_max,
-        "exec_calls": exec_calls,
-        "wait_calls": wait_calls,
-        "other_tool_calls": other_tool_calls,
-        "polling_calls": polling_calls,
-        "image_count": image_count,
-        "truncation_count": truncation_count,
-        "quota_5h_start_pct": q5_start,
-        "quota_5h_end_pct": q5_end,
-        "quota_5h_delta_pct": q5_delta,
-        "quota_7d_start_pct": q7_start,
-        "quota_7d_end_pct": q7_end,
-        "quota_7d_delta_pct": q7_delta,
-        "credits_start": cred_start,
-        "credits_end": cred_end,
-    }
-
-    attributes: dict[str, Any] = {
-        "session_id": effective_sid,
-        "agent.runtime": "codex",
-        "agent.model": model or "unknown",
-        "status": status,
-        "schema_status": schema_status,
-    }
-    if asset:
-        attributes["asset"] = asset
-    if step:
-        attributes["step"] = step
-    if missing_fields:
-        attributes["missing_fields"] = ",".join(missing_fields)
-
-    base_labels = {
-        "project": proj_meta["project"],
-        "env": proj_meta["env"],
-        "service_name": "agent-session",
-        "agent_runtime": "codex",
-        "agent_model": model or "unknown",
-        "agent_mode": effort or "unknown",
-        "step_category": _step_category(step),
-        "status": status,
-        "schema_status": schema_status,
-    }
-
-    metrics: list[MetricPoint] = [
-        MetricPoint(
-            name="agent_collect_runs_total",
-            value=1.0,
-            kind="counter",
-            labels=base_labels,
-            timestamp_ns=event_ts_ns,
-        )
-    ]
-    if schema_status != "ok":
-        metrics.append(
-            MetricPoint(
-                name="telemetry_schema_errors_total",
-                value=1.0,
-                kind="counter",
-                labels=base_labels,
-                timestamp_ns=event_ts_ns,
-            )
-        )
-    if roundtrips > 0:
-        metrics.extend(
-            [
-                MetricPoint(
-                    name="agent_session_context_mean_tokens",
-                    value=float(ctx_mean),
-                    kind="gauge",
-                    labels=base_labels,
-                    timestamp_ns=event_ts_ns,
-                ),
-                MetricPoint(
-                    name="agent_session_context_max_tokens",
-                    value=float(ctx_max),
-                    kind="gauge",
-                    labels=base_labels,
-                    timestamp_ns=event_ts_ns,
-                ),
-            ]
-        )
-    if q5_delta is not None:
-        metrics.append(
-            MetricPoint(
-                name="agent_session_quota_5h_delta_percent",
-                value=float(q5_delta),
-                kind="gauge",
-                labels={**base_labels, "window": "5h"},
-                timestamp_ns=event_ts_ns,
-            )
-        )
-
-    severity = "ERROR" if schema_status == "broken" else ("WARN" if schema_status == "degraded" else "INFO")
-    return TelemetryEvent(
+    asset, step = extract_asset_and_step(prompt_texts)
+    return build_session_summary_event(
         event_id=f"codex:{effective_sid}",
-        event_name="agent.session.summary",
-        timestamp_ns=event_ts_ns,
-        severity=severity,
-        resource=resource,
-        attributes=attributes,
-        body=body,
-        metrics=metrics,
+        runtime="codex",
+        model=model,
+        mode=effort,
+        session_id=effective_sid,
+        cwd=cwd,
+        started_at=first_ts,
+        ended_at=last_ts,
+        status=status,
+        schema_status=schema_status,
+        missing_fields=missing_fields,
+        asset=asset,
+        step=step,
+        turns=len(turn_ids) if turn_ids else (1 if roundtrips else 0),
+        roundtrips=roundtrips,
+        input_tokens=total_in,
+        cached_tokens=total_cached,
+        uncached_tokens=uncached_in,
+        output_tokens=total_out,
+        reasoning_tokens=total_reasoning,
+        compactions=compactions,
+        compaction_in=compaction_in,
+        compaction_out=compaction_out,
+        ctx_min=ctx_min,
+        ctx_median=ctx_median,
+        ctx_mean=ctx_mean,
+        ctx_max=ctx_max,
+        exec_calls=exec_calls,
+        wait_calls=wait_calls,
+        other_tool_calls=other_tool_calls,
+        polling_calls=polling_calls,
+        image_count=image_count,
+        truncation_count=truncation_count,
+        quota_5h_delta=q5_delta,
+        extra_body={
+            "parent_session_id": session_id,
+            "source": source,
+            "file_name": path.name,
+            "file_size_bytes": st.st_size,
+            "line_count": line_count,
+            "approval_policy": approval_policy,
+            "sandbox_type": sandbox_type,
+            "quota_5h_start_pct": q5_start,
+            "quota_5h_end_pct": q5_end,
+            "quota_5h_delta_pct": q5_delta,
+            "quota_7d_start_pct": q7_start,
+            "quota_7d_end_pct": q7_end,
+            "quota_7d_delta_pct": q7_delta,
+            "credits_start": cred_start,
+            "credits_end": cred_end,
+        },
     )

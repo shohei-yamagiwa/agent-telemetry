@@ -140,6 +140,15 @@ class TelemetryStore:
                 summary_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS collected_files (
+                file_path TEXT PRIMARY KEY,
+                runtime TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                last_collected_at TEXT NOT NULL,
+                schema_status TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS codex_files (
                 file_path TEXT PRIMARY KEY,
                 file_size INTEGER NOT NULL,
@@ -147,6 +156,16 @@ class TelemetryStore:
                 last_collected_at TEXT NOT NULL,
                 schema_status TEXT NOT NULL
             );
+            """
+        )
+        # Migrate legacy codex_files entries if any exist
+        self.conn.execute(
+            """
+            INSERT OR IGNORE INTO collected_files (
+                file_path, runtime, file_size, mtime_ns, last_collected_at, schema_status
+            )
+            SELECT file_path, 'codex', file_size, mtime_ns, last_collected_at, schema_status
+            FROM codex_files
             """
         )
         self.conn.commit()
@@ -237,31 +256,38 @@ class TelemetryStore:
         )
         return cum_val, start_ns
 
-    def should_collect_codex_file(self, path: Path) -> bool:
+    def should_collect_file(self, path: Path) -> bool:
         st = path.stat()
         row = self.conn.execute(
-            "SELECT file_size, mtime_ns FROM codex_files WHERE file_path = ?",
+            "SELECT file_size, mtime_ns FROM collected_files WHERE file_path = ?",
             (str(path),),
         ).fetchone()
         if row is None:
             return True
         return int(row["file_size"]) != st.st_size or int(row["mtime_ns"]) != st.st_mtime_ns
 
-    def record_codex_file(self, path: Path, schema_status: str) -> None:
+    def record_collected_file(self, path: Path, runtime: str, schema_status: str) -> None:
         st = path.stat()
         self.conn.execute(
             """
-            INSERT INTO codex_files (file_path, file_size, mtime_ns, last_collected_at, schema_status)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO collected_files (file_path, runtime, file_size, mtime_ns, last_collected_at, schema_status)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_path) DO UPDATE SET
+                runtime = excluded.runtime,
                 file_size = excluded.file_size,
                 mtime_ns = excluded.mtime_ns,
                 last_collected_at = excluded.last_collected_at,
                 schema_status = excluded.schema_status
             """,
-            (str(path), st.st_size, st.st_mtime_ns, _utc_now_iso(), schema_status),
+            (str(path), runtime, st.st_size, st.st_mtime_ns, _utc_now_iso(), schema_status),
         )
         self.conn.commit()
+
+    def should_collect_codex_file(self, path: Path) -> bool:
+        return self.should_collect_file(path)
+
+    def record_codex_file(self, path: Path, schema_status: str) -> None:
+        self.record_collected_file(path, "codex", schema_status)
 
     def get_status(self) -> dict[str, Any]:
         sent_count = self.conn.execute("SELECT COUNT(*) FROM sent_events").fetchone()[0]
