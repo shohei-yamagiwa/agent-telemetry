@@ -8,7 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_telemetry.config import normalize_otlp_base_url
 from agent_telemetry.otlp import (
     AGGREGATION_TEMPORALITY_CUMULATIVE,
+    OtlpSendError,
     _build_basic_auth,
+    _check_partial_success,
     build_otlp_logs_payload,
     build_otlp_metrics_payload,
 )
@@ -77,6 +79,14 @@ class SchemaAndOtlpTests(unittest.TestCase):
         self.assertEqual(m["sum"]["aggregationTemporality"], AGGREGATION_TEMPORALITY_CUMULATIVE)
         self.assertTrue(m["sum"]["isMonotonic"])
         self.assertEqual(m["sum"]["dataPoints"][0]["asDouble"], 3.0)
+
+    def test_partial_success_rejection_raises(self) -> None:
+        _check_partial_success("v1/logs", '{"partialSuccess":{"rejectedLogRecords":0}}')
+        with self.assertRaises(OtlpSendError):
+            _check_partial_success(
+                "v1/logs",
+                '{"partialSuccess":{"rejectedLogRecords":"1","errorMessage":"too old"}}',
+            )
 
 
 if __name__ == "__main__":
