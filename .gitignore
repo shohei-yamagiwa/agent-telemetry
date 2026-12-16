@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tests & linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Telemetry runtime & secrets safety net
+.env
+.env.*
+credentials.json
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+spool/
+*.lock
+*.log

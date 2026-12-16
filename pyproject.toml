@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-telemetry"
+version = "0.1.0"
+description = "Vendor-neutral, zero-dependency telemetry spool and OTLP sender for AI coding agents and build pipelines."
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+agent-telemetry = "agent_telemetry.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
