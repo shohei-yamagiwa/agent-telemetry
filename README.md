@@ -17,8 +17,13 @@ Vendor-neutral, zero-dependency telemetry spool, SQLite archive, and OTLP/HTTP s
 # 1. Configure Grafana Cloud credentials (stored in %USERPROFILE%\.config\agent-telemetry\credentials.json)
 D:\agent-telemetry\agent-telemetry.cmd init-config
 
-# 2. Collect Codex sessions (dry-run flush first)
+# 2. Collect Codex, Claude Code, and Antigravity sessions (dry-run flush first)
+D:\agent-telemetry\agent-telemetry.cmd collect --since-hours 24 --flush --dry-run
+
+# Or target a single runtime:
 D:\agent-telemetry\agent-telemetry.cmd collect-codex --date 2026-12-16 --flush --dry-run
+D:\agent-telemetry\agent-telemetry.cmd collect-claude --since-hours 24 --flush --dry-run
+D:\agent-telemetry\agent-telemetry.cmd collect-antigravity --since-hours 24 --flush --dry-run
 
 # 3. Emit custom bot / wrapper event from JSON
 echo {"event_name":"bot.task.lifecycle","project":"dendrite","agent_runtime":"orca_bot","status":"ok","duration_sec":12.3} | D:\agent-telemetry\agent-telemetry.cmd emit --stdin --flush
