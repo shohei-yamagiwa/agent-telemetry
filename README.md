@@ -31,3 +31,15 @@ echo {"event_name":"bot.task.lifecycle","project":"dendrite","agent_runtime":"or
 # 4. Check status
 D:\agent-telemetry\agent-telemetry.cmd status
 ```
+
+## Periodic Background Sync (Windows Task Scheduler)
+
+Runs silently via `pythonw.exe` every 10 minutes without opening a console window, logging to `%LOCALAPPDATA%\agent-telemetry\sync.log`:
+
+```powershell
+# Register task (AgentTelemetrySync, 10-minute interval, 6h lookback)
+powershell -ExecutionPolicy Bypass -File D:\agent-telemetry\scripts\install_scheduled_task.ps1
+
+# Remove task
+powershell -ExecutionPolicy Bypass -File D:\agent-telemetry\scripts\uninstall_scheduled_task.ps1
+```
